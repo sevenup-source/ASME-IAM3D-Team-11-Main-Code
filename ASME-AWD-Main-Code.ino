@@ -1,322 +1,745 @@
-// ============================================================
-//  RC Car — Firmware v3  (4WD, dual TB6612FNG)
-//  ESP32 + 2× TB6612FNG + MG90S + 4× N20-1000 + 8BitDo 2C
-//  Board: ESP32 Dev Module (Bluepad32 board package)
-//  Fixes: timer 3 allocation before Bluepad32, GPIO 0 removed,
-//         servo attach order corrected
-// ============================================================
 
-#include <Bluepad32.h>
+/*
+==============================================================
+  ROVER FIRMWARE V4
+  ESP32 Dev Module
+  6WD Rover - Front Wheel Steering - FPV Ready
+
+  Hardware architecture:
+  - ESP32 Dev Module
+  - 3 x dual-channel TB6612-compatible motor drivers
+  - 6 x 12V DC gearmotors
+  - 1 x 25kg steering servo
+  - 4S LiPo battery
+  - 6-channel radio receiver (PPM interface initially)
+  - Analog FPV camera and VTX (independent video path)
+
+  IMPORTANT:
+  This version assumes TB6612FNG-compatible drivers.
+  PWM is applied to AIN/BIN direction inputs.
+  PWMA/PWMB must be held HIGH.
+  All three STBY inputs share GPIO 32.
+
+  Receiver input currently assumes PPM.
+  Verify receiver protocol before connecting.
+
+  Created: December 2026
+==============================================================
+*/
+
+#include <Arduino.h>
 #include <ESP32Servo.h>
 
-// ── Servo & peripheral pins ───────────────────────────────────
-#define PIN_SERVO      21
-#define PIN_LED_LEFT   32
-#define PIN_LED_RIGHT  33
-#define PIN_LED_BRAKE  19
-#define PIN_BUZZER     23
+// ============================================================
+// 1. CONFIGURATION
+// ============================================================
 
-// ── TB6612FNG #1 — FRONT axle ─────────────────────────────────
-#define F_AIN1   25   // Front-Left direction A
-#define F_AIN2   26   // Front-Left direction B
-#define F_PWMA   27   // Front-Left speed
-#define F_BIN1   14   // Front-Right direction A
-#define F_BIN2   12   // Front-Right direction B
-#define F_PWMB   13   // Front-Right speed
+// Motor driver configuration
+#define DRIVER_TB6612_COMPATIBLE 1
 
-// ── TB6612FNG #2 — REAR axle ──────────────────────────────────
-#define R_AIN1   16   // Rear-Left direction A
-#define R_AIN2   17   // Rear-Left direction B
-#define R_PWMA    4   // Rear-Left speed
-#define R_BIN1    2   // Rear-Right direction A
-#define R_BIN2   15   // Rear-Right direction B
-#define R_PWMB   22   // Rear-Right speed (GPIO 22 — safe pin)
+// Receiver configuration
+#define RECEIVER_PPM 1
 
-// Both STBY pins wired together to this single ESP32 pin
-#define PIN_STBY  5
+// Battery monitoring is disabled until the divider is measured.
+#define BATTERY_MONITOR_ENABLED 0
 
-// ── Tuning constants — adjust these to fit your build ─────────
-#define SERVO_CENTER      90   // degrees — tweak if wheels don't center
-#define SERVO_LEFT_MAX    45   // degrees — full left lock
-#define SERVO_RIGHT_MAX  135   // degrees — full right lock
-#define DEADBAND          20   // joystick deadband (out of ±512)
-#define TRIGGER_DEADBAND  15   // trigger noise floor (out of 0–1023)
-#define MAX_SPEED        200   // governed speed 0–255
-#define BOOST_SPEED      255   // hold A for full power
-#define AXIS_MAX         512   // Bluepad32 axis range
+// ============================================================
+// 2. PIN DEFINITIONS
+// ============================================================
 
-// ── Blinker timing ────────────────────────────────────────────
-#define BLINK_ON_MS   300
-#define BLINK_OFF_MS  300
+// FRONT LEFT
+#define FL_IN1 4
+#define FL_IN2 13
 
-// ── Reverse reading method ────────────────────────────────────
-// If L2 trigger doesn't reverse, change BRAKE_METHOD to AXISRX_METHOD
-#define BRAKE_METHOD   0
-#define AXISRX_METHOD  1
-#define READ_REVERSE   BRAKE_METHOD
+// FRONT RIGHT
+#define FR_IN1 14
+#define FR_IN2 16
 
-// ── Globals ───────────────────────────────────────────────────
+// MIDDLE LEFT
+#define ML_IN1 17
+#define ML_IN2 18
+
+// MIDDLE RIGHT
+#define MR_IN1 19
+#define MR_IN2 21
+
+// REAR LEFT
+#define RL_IN1 22
+#define RL_IN2 23
+
+// REAR RIGHT
+#define RR_IN1 25
+#define RR_IN2 26
+
+// Shared motor-driver standby
+#define PIN_STBY 32
+
+// Steering
+#define PIN_SERVO 27
+
+// Receiver
+#define PIN_RECEIVER 35
+
+// Battery monitoring
+#define PIN_BATTERY 34
+
+// Status indicator
+#define PIN_STATUS_LED 33
+
+// ============================================================
+// 3. TUNING SETTINGS
+// ============================================================
+
+// Servo calibration
+#define SERVO_CENTER 90
+#define SERVO_LEFT_LIMIT 55
+#define SERVO_RIGHT_LIMIT 125
+
+#define SERVO_MIN_US 1200
+#define SERVO_MAX_US 1800
+
+// Motor speed
+// Begin testing with limited power.
+#define MAX_PWM 100
+#define MAX_PWM_REVERSE 100
+
+// Input calibration
+#define RC_MIN 1000
+#define RC_CENTER 1500
+#define RC_MAX 2000
+
+#define RC_DEADBAND 40
+
+// Receiver failsafe
+#define RECEIVER_TIMEOUT_MS 150
+
+// Battery thresholds
+#define BATTERY_WARNING 14.0f
+#define BATTERY_CUTOFF 13.2f
+
+// Battery divider ratio MUST be measured.
+// Example: 2.0 means the divider reduces voltage by 2.
+#define BATTERY_DIVIDER_RATIO 0.0f
+
+// Receiver channel mapping (zero-based)
+#define CH_STEERING 0
+#define CH_THROTTLE 1
+#define CH_ARM 2
+#define CH_ESTOP 3
+#define CH_AUX1 4
+#define CH_AUX2 5
+
+// ============================================================
+// 4. MOTOR STRUCTURE
+// ============================================================
+
+struct Motor {
+  uint8_t in1;
+  uint8_t in2;
+  int currentSpeed;
+};
+
+// Six independently addressable motors
+Motor motors[6] = {
+  {FL_IN1, FL_IN2, 0},
+  {FR_IN1, FR_IN2, 0},
+  {ML_IN1, ML_IN2, 0},
+  {MR_IN1, MR_IN2, 0},
+  {RL_IN1, RL_IN2, 0},
+  {RR_IN1, RR_IN2, 0}
+};
+
+enum MotorPosition {
+  FRONT_LEFT = 0,
+  FRONT_RIGHT,
+  MIDDLE_LEFT,
+  MIDDLE_RIGHT,
+  REAR_LEFT,
+  REAR_RIGHT
+};
+
+// ============================================================
+// 5. GLOBAL OBJECTS
+// ============================================================
+
 Servo steeringServo;
-ControllerPtr myController = nullptr;
 
-bool leftSignalOn  = false;
-bool rightSignalOn = false;
-bool hazardOn      = false;
-unsigned long lastBlinkTime = 0;
-bool blinkState = false;
+bool roverArmed = false;
+bool receiverConnected = false;
+bool emergencyStop = false;
+bool lowBattery = false;
 
-bool diagMode = false;
-unsigned long diagStart = 0;
+int currentThrottle = 0;
+int currentSteering = SERVO_CENTER;
 
-// ── Bluepad32 callbacks ───────────────────────────────────────
-void onConnectedController(ControllerPtr ctl) {
-  Serial.println("=== Controller connected ===");
-  Serial.println("Running 5s diagnostic — move triggers and sticks...");
-  myController = ctl;
-  diagMode  = true;
-  diagStart = millis();
-}
+float batteryVoltage = 0.0f;
 
-void onDisconnectedController(ControllerPtr ctl) {
-  Serial.println("Controller disconnected — stopping.");
-  myController = nullptr;
-  stopAll();
-}
+unsigned long lastStatusUpdate = 0;
+unsigned long lastBatteryUpdate = 0;
+unsigned long lastDebugUpdate = 0;
 
-// ── Motor helpers ─────────────────────────────────────────────
-void setMotorChannel(uint8_t in1, uint8_t in2, uint8_t pwm, int speed) {
-  speed = constrain(speed, -255, 255);
-  if (speed > 0) {
-    digitalWrite(in1, HIGH);
-    digitalWrite(in2, LOW);
-  } else if (speed < 0) {
-    digitalWrite(in1, LOW);
-    digitalWrite(in2, HIGH);
-    speed = -speed;
-  } else {
-    digitalWrite(in1, LOW);
-    digitalWrite(in2, LOW);
+// ============================================================
+// 6. PPM RECEIVER
+// ============================================================
+
+#if RECEIVER_PPM
+
+#define PPM_CHANNEL_COUNT 6
+#define PPM_SYNC_GAP 3000
+
+volatile uint16_t ppmChannels[PPM_CHANNEL_COUNT] = {
+  1500, 1500, 1000, 1000, 1000, 1000
+};
+
+volatile uint8_t ppmIndex = 0;
+volatile uint32_t lastValidFrame = 0;
+volatile uint32_t previousEdge = 0;
+
+void IRAM_ATTR ppmInterrupt() {
+
+  uint32_t now = micros();
+  uint32_t pulse = now - previousEdge;
+
+  previousEdge = now;
+
+  if (pulse > PPM_SYNC_GAP) {
+
+    if (ppmIndex >= PPM_CHANNEL_COUNT) {
+      lastValidFrame = now;
+    }
+
+    ppmIndex = 0;
+    return;
   }
-  analogWrite(pwm, speed);
+
+  if (pulse >= 800 && pulse <= 2200) {
+
+    if (ppmIndex < PPM_CHANNEL_COUNT) {
+      ppmChannels[ppmIndex] = pulse;
+      ppmIndex++;
+    }
+  }
 }
 
-void driveAll(int speed) {
-  setMotorChannel(F_AIN1, F_AIN2, F_PWMA, speed);  // Front-Left
-  setMotorChannel(F_BIN1, F_BIN2, F_PWMB, speed);  // Front-Right
-  setMotorChannel(R_AIN1, R_AIN2, R_PWMA, speed);  // Rear-Left
-  setMotorChannel(R_BIN1, R_BIN2, R_PWMB, speed);  // Rear-Right
+bool readReceiver(uint16_t output[]) {
+
+  noInterrupts();
+
+  uint32_t frameTime = lastValidFrame;
+
+  for (int i = 0; i < PPM_CHANNEL_COUNT; i++) {
+    output[i] = ppmChannels[i];
+  }
+
+  interrupts();
+
+  uint32_t now = micros();
+
+  if (frameTime == 0) {
+    return false;
+  }
+
+  if ((now - frameTime) > RECEIVER_TIMEOUT_MS * 1000UL) {
+    return false;
+  }
+
+  for (int i = 0; i < PPM_CHANNEL_COUNT; i++) {
+
+    if (output[i] < 900 || output[i] > 2100) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
-void stopMotors() {
-  driveAll(0);
+#endif
+
+// ============================================================
+// 7. MOTOR CONTROL
+// ============================================================
+
+// TB6612-compatible control.
+//
+// PWMA/PWMB must be held HIGH.
+// Direction pins receive PWM.
+//
+// This method is NOT compatible with every dual H-bridge.
+
+void initializeMotor(Motor &motor) {
+
+  pinMode(motor.in1, OUTPUT);
+  pinMode(motor.in2, OUTPUT);
+
+  analogWrite(motor.in1, 0);
+  analogWrite(motor.in2, 0);
+
+  motor.currentSpeed = 0;
 }
 
-void stopAll() {
-  stopMotors();
+void setMotor(int index, int speed) {
+
+  if (index < 0 || index >= 6) return;
+
+  speed = constrain(speed, -255, 255);
+
+  Motor &motor = motors[index];
+
+  if (!roverArmed || emergencyStop || lowBattery) {
+    speed = 0;
+  }
+
+  int pwm = abs(speed);
+
+  if (speed > 0) {
+
+    analogWrite(motor.in1, pwm);
+    analogWrite(motor.in2, 0);
+
+  } else if (speed < 0) {
+
+    analogWrite(motor.in1, 0);
+    analogWrite(motor.in2, pwm);
+
+  } else {
+
+    analogWrite(motor.in1, 0);
+    analogWrite(motor.in2, 0);
+  }
+
+  motor.currentSpeed = speed;
+}
+
+void stopAllMotors() {
+
+  for (int i = 0; i < 6; i++) {
+
+    analogWrite(motors[i].in1, 0);
+    analogWrite(motors[i].in2, 0);
+
+    motors[i].currentSpeed = 0;
+  }
+}
+
+// ============================================================
+// 8. SIX-WHEEL DRIVE
+// ============================================================
+
+void driveRover(int speed) {
+
+  speed = constrain(speed, -MAX_PWM_REVERSE, MAX_PWM);
+
+  if (!roverArmed || emergencyStop || lowBattery) {
+    stopAllMotors();
+    return;
+  }
+
+  // All six wheels receive the same base speed.
+  // Individual calibration can be added later.
+
+  for (int i = 0; i < 6; i++) {
+    setMotor(i, speed);
+  }
+
+  currentThrottle = speed;
+}
+
+// ============================================================
+// 9. STEERING
+// ============================================================
+
+void initializeSteering() {
+
+  steeringServo.setPeriodHertz(50);
+
+  steeringServo.attach(
+    PIN_SERVO,
+    500,
+    2400
+  );
+
   steeringServo.write(SERVO_CENTER);
-  digitalWrite(PIN_LED_LEFT,  LOW);
-  digitalWrite(PIN_LED_RIGHT, LOW);
-  digitalWrite(PIN_LED_BRAKE, LOW);
-  noTone(PIN_BUZZER);
+
+  currentSteering = SERVO_CENTER;
 }
 
-// ── Trigger reading ───────────────────────────────────────────
-int getRawForward() {
-  return myController->throttle();  // R2, range 0–1023
+void setSteering(int receiverValue) {
+
+  receiverValue = constrain(
+    receiverValue,
+    RC_MIN,
+    RC_MAX
+  );
+
+  int angle;
+
+  if (abs(receiverValue - RC_CENTER) < RC_DEADBAND) {
+
+    angle = SERVO_CENTER;
+
+  } else {
+
+    angle = map(
+      receiverValue,
+      RC_MIN,
+      RC_MAX,
+      SERVO_LEFT_LIMIT,
+      SERVO_RIGHT_LIMIT
+    );
+  }
+
+  angle = constrain(
+    angle,
+    SERVO_LEFT_LIMIT,
+    SERVO_RIGHT_LIMIT
+  );
+
+  int pulse = map(
+    angle,
+    0,
+    180,
+    SERVO_MIN_US,
+    SERVO_MAX_US
+  );
+
+  steeringServo.writeMicroseconds(pulse);
+
+  currentSteering = angle;
 }
 
-int getRawReverse() {
-#if READ_REVERSE == BRAKE_METHOD
-  return myController->brake();     // L2, range 0–1023
-#else
-  int v = myController->axisRX();
-  return (v > 0) ? map(v, 0, 512, 0, 1023) : 0;
+// ============================================================
+// 10. SAFETY SYSTEM
+// ============================================================
+
+void disarmRover() {
+
+  roverArmed = false;
+  currentThrottle = 0;
+
+  stopAllMotors();
+
+  digitalWrite(PIN_STBY, LOW);
+
+  steeringServo.write(SERVO_CENTER);
+
+  currentSteering = SERVO_CENTER;
+}
+
+void emergencyStopRover() {
+
+  emergencyStop = true;
+
+  disarmRover();
+
+  Serial.println("[SAFETY] EMERGENCY STOP");
+}
+
+void updateSafety() {
+
+  uint16_t channels[PPM_CHANNEL_COUNT];
+
+  receiverConnected = readReceiver(channels);
+
+  if (!receiverConnected) {
+
+    disarmRover();
+
+    Serial.println("[SAFETY] Receiver signal lost");
+
+    return;
+  }
+
+  bool armSwitch = channels[CH_ARM] > 1700;
+  bool stopSwitch = channels[CH_ESTOP] > 1700;
+
+  if (stopSwitch) {
+
+    emergencyStopRover();
+
+    return;
+  }
+
+  // Require the emergency-stop switch to be released
+  // and the arming switch to be deliberately activated.
+
+  if (emergencyStop) {
+
+    if (channels[CH_ESTOP] < 1300) {
+      emergencyStop = false;
+    }
+
+    disarmRover();
+
+    return;
+  }
+
+  if (!armSwitch) {
+
+    disarmRover();
+
+    return;
+  }
+
+  if (lowBattery) {
+
+    disarmRover();
+
+    return;
+  }
+
+  if (!roverArmed) {
+
+    stopAllMotors();
+
+    digitalWrite(PIN_STBY, HIGH);
+
+    roverArmed = true;
+
+    Serial.println("[SAFETY] Rover armed");
+  }
+}
+
+// ============================================================
+// 11. BATTERY MONITORING
+// ============================================================
+
+void updateBattery() {
+
+#if BATTERY_MONITOR_ENABLED
+
+  if (BATTERY_DIVIDER_RATIO <= 0.0f) {
+    return;
+  }
+
+  if (millis() - lastBatteryUpdate < 1000) {
+    return;
+  }
+
+  lastBatteryUpdate = millis();
+
+  uint32_t total = 0;
+
+  for (int i = 0; i < 10; i++) {
+    total += analogRead(PIN_BATTERY);
+  }
+
+  float average = total / 10.0f;
+
+  float adcVoltage = average * (3.3f / 4095.0f);
+
+  batteryVoltage = adcVoltage * BATTERY_DIVIDER_RATIO;
+
+  Serial.printf(
+    "[BATTERY] Voltage: %.2f V\n",
+    batteryVoltage
+  );
+
+  if (batteryVoltage <= BATTERY_CUTOFF) {
+
+    lowBattery = true;
+
+    disarmRover();
+
+    Serial.println("[BATTERY] LOW VOLTAGE CUTOFF");
+
+  } else if (batteryVoltage <= BATTERY_WARNING) {
+
+    Serial.println("[BATTERY] WARNING: LOW BATTERY");
+  }
+
 #endif
 }
 
-// ── Blinker update ────────────────────────────────────────────
-void updateBlinkers(bool l, bool r, bool haz) {
-  unsigned long now = millis();
-  if (now - lastBlinkTime >= (blinkState ? BLINK_ON_MS : BLINK_OFF_MS)) {
-    blinkState    = !blinkState;
-    lastBlinkTime = now;
+// ============================================================
+// 12. STATUS INDICATOR
+// ============================================================
+
+void updateStatusLED() {
+
+  if (millis() - lastStatusUpdate < 250) {
+    return;
   }
-  if (haz) {
-    digitalWrite(PIN_LED_LEFT,  blinkState ? HIGH : LOW);
-    digitalWrite(PIN_LED_RIGHT, blinkState ? HIGH : LOW);
+
+  lastStatusUpdate = millis();
+
+  if (!receiverConnected || emergencyStop || lowBattery) {
+
+    digitalWrite(PIN_STATUS_LED, LOW);
+
+  } else if (roverArmed) {
+
+    digitalWrite(PIN_STATUS_LED, HIGH);
+
   } else {
-    digitalWrite(PIN_LED_LEFT,  l && blinkState ? HIGH : LOW);
-    digitalWrite(PIN_LED_RIGHT, r && blinkState ? HIGH : LOW);
-  }
-}
 
-// ── Diagnostic print ──────────────────────────────────────────
-void runDiagnostic() {
-  static unsigned long lastDiag = 0;
-  if (millis() - lastDiag < 150) return;
-  lastDiag = millis();
-  Serial.printf(
-    "[DIAG] throttle:%4d  brake:%4d  axisY:%4d  axisRY:%4d  axisRX:%4d  btns:0x%04X\n",
-    myController->throttle(),
-    myController->brake(),
-    myController->axisY(),
-    myController->axisRY(),
-    myController->axisRX(),
-    myController->buttons()
-  );
-  if (millis() - diagStart > 5000) {
-    diagMode = false;
-    Serial.println("[DIAG] Done — ready to drive!");
-    Serial.println("If reverse didn't work, change READ_REVERSE to AXISRX_METHOD.");
-  }
-}
-
-// ── Main gamepad processing ───────────────────────────────────
-void processGamepad() {
-  if (!myController || !myController->isConnected()) {
-    stopAll();
-    return;
-  }
-
-  // Diagnostic runs for first 5 seconds after connect
-  if (diagMode) {
-    runDiagnostic();
-    stopMotors();
-    steeringServo.write(SERVO_CENTER);
-    return;
-  }
-
-  // ── Read buttons ──────────────────────────────────────────
-  bool btnA      = myController->a();
-  bool btnB      = myController->b();
-  bool bumperL   = myController->l1();
-  bool bumperR   = myController->r1();
-  bool btnSelect = myController->miscSelect();
-  bool btnStart  = myController->miscStart();
-
-  // ── Throttle via triggers ─────────────────────────────────
-  int rawFwd = getRawForward();
-  int rawRev = getRawReverse();
-  int throttle = 0;
-
-  if (rawFwd > TRIGGER_DEADBAND) {
-    throttle = map(rawFwd, 0, 1023, 0, btnA ? BOOST_SPEED : MAX_SPEED);
-  } else if (rawRev > TRIGGER_DEADBAND) {
-    throttle = -map(rawRev, 0, 1023, 0, MAX_SPEED);
-  }
-
-  // B button = emergency stop
-  if (btnB) throttle = 0;
-
-  // ── Steering — left stick X ───────────────────────────────
-  int rawSteer   = myController->axisX();
-  int servoAngle = (abs(rawSteer) < DEADBAND)
-    ? SERVO_CENTER
-    : map(rawSteer, -AXIS_MAX, AXIS_MAX, SERVO_LEFT_MAX, SERVO_RIGHT_MAX);
-  servoAngle = constrain(servoAngle, SERVO_LEFT_MAX, SERVO_RIGHT_MAX);
-
-  // ── Drive ─────────────────────────────────────────────────
-  driveAll(throttle);
-  steeringServo.write(servoAngle);
-
-  // ── Brake light ───────────────────────────────────────────
-  digitalWrite(PIN_LED_BRAKE, (throttle < 0 || btnB) ? HIGH : LOW);
-
-  // ── Turn signals & hazards (debounced toggles) ────────────
-  static bool lastBumperL = false;
-  static bool lastBumperR = false;
-  static bool lastSelect  = false;
-
-  if (bumperL && !lastBumperL) {
-    leftSignalOn  = !leftSignalOn;
-    hazardOn      = false;
-  }
-  if (bumperR && !lastBumperR) {
-    rightSignalOn = !rightSignalOn;
-    hazardOn      = false;
-  }
-  if (btnSelect && !lastSelect) {
-    hazardOn      = !hazardOn;
-    leftSignalOn  = false;
-    rightSignalOn = false;
-  }
-  lastBumperL = bumperL;
-  lastBumperR = bumperR;
-  lastSelect  = btnSelect;
-
-  updateBlinkers(leftSignalOn, rightSignalOn, hazardOn);
-
-  // ── Horn ──────────────────────────────────────────────────
-  if (btnStart) {
-    tone(PIN_BUZZER, 2637); delay(300);
-    noTone(PIN_BUZZER); delay(40);
-    tone(PIN_BUZZER, 2093); delay(300);
-    noTone(PIN_BUZZER);
-  }
-
-  // ── Serial debug every 200ms ──────────────────────────────
-  static unsigned long lastPrint = 0;
-  if (millis() - lastPrint > 200) {
-    lastPrint = millis();
-    Serial.printf(
-      "Fwd:%4d  Rev:%4d  Thr:%4d  Servo:%3d | L:%d R:%d Haz:%d Brake:%d Boost:%d\n",
-      rawFwd, rawRev, throttle, servoAngle,
-      leftSignalOn, rightSignalOn, hazardOn,
-      (throttle < 0 || btnB), btnA
+    digitalWrite(
+      PIN_STATUS_LED,
+      !digitalRead(PIN_STATUS_LED)
     );
   }
 }
 
-// ── Setup ─────────────────────────────────────────────────────
-void setup() {
-  Serial.begin(115200);
-  Serial.println("RC Car v3 booting...");
+// ============================================================
+// 13. DEBUGGING
+// ============================================================
 
-  // ── Motor pins ──────────────────────────────────────────
-  uint8_t motorPins[] = {
-    F_AIN1, F_AIN2, F_PWMA,
-    F_BIN1, F_BIN2, F_PWMB,
-    R_AIN1, R_AIN2, R_PWMA,
-    R_BIN1, R_BIN2, R_PWMB,
-    PIN_STBY
-  };
-  for (uint8_t p : motorPins) pinMode(p, OUTPUT);
-  digitalWrite(PIN_STBY, HIGH);
-  stopMotors();
+void printDiagnostics(uint16_t channels[]) {
 
-  // ── Peripheral pins ─────────────────────────────────────
-  pinMode(PIN_LED_LEFT,  OUTPUT);
-  pinMode(PIN_LED_RIGHT, OUTPUT);
-  pinMode(PIN_LED_BRAKE, OUTPUT);
-  pinMode(PIN_BUZZER,    OUTPUT);
+  if (millis() - lastDebugUpdate < 500) {
+    return;
+  }
 
-  // ── LED + buzzer self-test ───────────────────────────────
-  Serial.println("Self-test...");
-  digitalWrite(PIN_LED_LEFT,  HIGH); delay(200);
-  digitalWrite(PIN_LED_RIGHT, HIGH); delay(200);
-  digitalWrite(PIN_LED_BRAKE, HIGH); delay(200);
-  tone(PIN_BUZZER, 1000); delay(150); noTone(PIN_BUZZER);
-  digitalWrite(PIN_LED_LEFT,  LOW);
-  digitalWrite(PIN_LED_RIGHT, LOW);
-  digitalWrite(PIN_LED_BRAKE, LOW);
+  lastDebugUpdate = millis();
 
-  // ── Servo — MUST come before BP32.setup() ───────────────
-  // Allocate timer 3 first — Bluepad32 uses timers 0-2
-  ESP32PWM::allocateTimer(3);
-  steeringServo.setPeriodHertz(50);
-  steeringServo.attach(PIN_SERVO, 500, 2400);
-  steeringServo.write(SERVO_CENTER);
-  delay(500);
+  Serial.printf(
+    "[ROVER] Armed:%d Receiver:%d "
+    "Throttle:%d Steering:%d "
+    "Battery:%.2fV\n",
+    roverArmed,
+    receiverConnected,
+    currentThrottle,
+    currentSteering,
+    batteryVoltage
+  );
 
-  // ── Bluepad32 — LAST, after servo is claimed ────────────
-  BP32.setup(&onConnectedController, &onDisconnectedController);
-  BP32.forgetBluetoothKeys();  // comment out after first successful pair
-
-  Serial.println("Ready — hold Start on 8BitDo 2C to pair.");
+  Serial.printf(
+    "[RC] Steering:%d Throttle:%d "
+    "Arm:%d EStop:%d\n",
+    channels[CH_STEERING],
+    channels[CH_THROTTLE],
+    channels[CH_ARM],
+    channels[CH_ESTOP]
+  );
 }
 
-// ── Loop ──────────────────────────────────────────────────────
+// ============================================================
+// 14. CONTROLLER PROCESSING
+// ============================================================
+
+void processController() {
+
+  uint16_t channels[PPM_CHANNEL_COUNT];
+
+  if (!readReceiver(channels)) 
+  {
+    receiverConnected = false;
+    disarmRover();
+    return;
+  }
+
+  receiverConnected = true;
+
+  // Safety checks before accepting driving commands.
+  updateSafety();
+
+  if (!roverArmed) {
+
+    stopAllMotors();
+
+    return;
+  }
+
+  // Steering
+  setSteering(channels[CH_STEERING]);
+
+  // Throttle
+  int throttleInput = channels[CH_THROTTLE];
+
+  int throttle = 0;
+
+  if (abs(throttleInput - RC_CENTER) > RC_DEADBAND) {
+
+    throttle = map(
+      throttleInput,
+      RC_MIN,
+      RC_MAX,
+      -MAX_PWM_REVERSE,
+      MAX_PWM
+    );
+  }
+
+  throttle = constrain(
+    throttle,
+    -MAX_PWM_REVERSE,
+    MAX_PWM
+  );
+
+  driveRover(throttle);
+
+  printDiagnostics(channels);
+}
+
+// ============================================================
+// 15. SETUP
+// ============================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  Serial.println();
+  Serial.println("=================================");
+  Serial.println("      ROVER FIRMWARE V4");
+  Serial.println("=================================");
+
+  // Status LED
+  pinMode(PIN_STATUS_LED, OUTPUT);
+  digitalWrite(PIN_STATUS_LED, LOW);
+
+  // Motor drivers
+  pinMode(PIN_STBY, OUTPUT);
+
+  // Keep all motor drivers disabled during initialization.
+  digitalWrite(PIN_STBY, LOW);
+
+  for (int i = 0; i < 6; i++) {
+    initializeMotor(motors[i]);
+  }
+
+  stopAllMotors();
+
+  // Servo
+  initializeSteering();
+
+  // Receiver
+  pinMode(PIN_RECEIVER, INPUT);
+
+  attachInterrupt(
+    digitalPinToInterrupt(PIN_RECEIVER),
+    ppmInterrupt,
+    RISING
+  );
+
+#if BATTERY_MONITOR_ENABLED
+  pinMode(PIN_BATTERY, INPUT);
+#endif
+
+  // Ensure motors remain disabled.
+  digitalWrite(PIN_STBY, LOW);
+
+  Serial.println("[INIT] Six motor channels initialized");
+  Serial.println("[INIT] Front steering initialized");
+  Serial.println("[INIT] PPM receiver initialized");
+
+#if !BATTERY_MONITOR_ENABLED
+  Serial.println("[INIT] Battery monitor disabled");
+#endif
+
+  Serial.println("[INIT] Waiting for receiver signal");
+  Serial.println("[INIT] Rover remains DISARMED");
+}
+
+// ============================================================
+// 16. MAIN LOOP
+// ============================================================
+
 void loop() {
-  if (BP32.update()) processGamepad();
-  delay(10);
+
+  processController();
+
+  updateBattery();
+
+  updateStatusLED();
+
+  // No blocking delays.
 }
